@@ -1,5 +1,19 @@
 name: Build NutriShield APK and AAB
 
+# Based on the original build.yaml (SHA-256 77589b426af0c29a...) and intended for the Phase 7 app package (nutrishield-app.zip). The legal gate, the draft/not-for-release
+# labelling, verify.js, the manifest audit and every signing condition are unchanged.
+# CI hardening (fix phase 8, finding NS-03). Behaviour of every build step is unchanged. What changed:
+#  - Signing secrets are no longer job-wide: only the steps that SIGN see them, and no Gradle build ever runs with them (the AAB and the release APK are
+#    built unsigned first, then signed in separate steps). npm install, the Gradle builds and the manifest audit never see a signing secret.
+#  - The build job is read-only (contents: read). Public publishing is a separate job with contents: write that runs ONLY if publishing was requested
+#    AND the legal gate says the documents are production-ready; the build job warns when publishing is requested but refused.
+#  - A failed signed release APK (build, sign or content check) no longer hides behind continue-on-error: all artifacts are uploaded first, then the
+#    run is turned red with an error annotation and a summary.
+#  - actions/checkout no longer leaves the GitHub token on disk (persist-credentials: false).
+#  - Actions are pinned to full commit SHAs (the release tag is in the trailing comment).
+#  - npm ci/install run with --ignore-scripts (the only install script in the lockfile is tesseract.js's donation postinstall).
+#  - app.js (the page script, moved out of index.html for the stricter CSP) is checked in the Android assets, APK and AAB like index.html.
+
 on:
   push:
     branches: [main, master]
@@ -18,8 +32,9 @@ on:
         type: boolean
         default: false
 
+# Read-only by default. Only the separate `publish` job (bottom of this file) has contents: write.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-apk-${{ github.ref }}
@@ -27,18 +42,23 @@ concurrency:
 
 jobs:
   build:
+    permissions:
+      contents: read
+    outputs:
+      legal_ready: ${{ steps.legal.outputs.ready }}
+      suffix: ${{ steps.legal.outputs.suffix }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
-      RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
-      RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
-      RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-      RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+      # Only yes/no flags are job-wide (a step's own env is not visible to its `if:`); the secret values are given to the steps that need them.
+      HAVE_DEBUG_KEYSTORE: ${{ secrets.DEBUG_KEYSTORE_B64 != '' }}
+      HAVE_RELEASE_KEY: ${{ secrets.RELEASE_KEYSTORE_B64 != '' && secrets.RELEASE_KEYSTORE_PASSWORD != '' && secrets.RELEASE_KEY_ALIAS != '' && secrets.RELEASE_KEY_PASSWORD != '' }}
       DROP_MLKIT: ${{ inputs.drop_mlkit }}
       DROP_TTS: ${{ inputs.drop_tts }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # Finds the app (label-scanner-upload.zip, or an unzipped folder) and copies it to a clean folder: _app
       # NOTE: this workflow never replaces files inside the app. What is in the zip is exactly what gets built.
@@ -73,10 +93,10 @@ jobs:
           rm -rf _app/node_modules _app/android _app/www/vendor/tess _unzipped
           echo "APP_DIR=$GITHUB_WORKSPACE/_app" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: 17
@@ -86,7 +106,7 @@ jobs:
         working-directory: ${{ env.APP_DIR }}
         run: |
           set -eo pipefail
-          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+          if [ -f package-lock.json ]; then npm ci --ignore-scripts --no-audit --no-fund; else npm install --ignore-scripts --no-audit --no-fund; fi
 
       - name: Prepare OCR engine and check the app files
         shell: bash
@@ -101,6 +121,13 @@ jobs:
         shell: bash
         working-directory: ${{ env.APP_DIR }}
         run: node scripts/legal-gate.js
+
+      - name: Public publishing is refused while the legal documents are drafts
+        if: (inputs.publish_latest == true || vars.PUBLISH_LATEST_APK == 'true') && steps.legal.outputs.ready != 'true'
+        shell: bash
+        run: |
+          echo "::warning title=Public APK publishing skipped::The legal documents are not production-ready, so no APK will be published to the public latest release."
+          echo "### :warning: Public publishing skipped (legal documents are drafts)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Deliberate plugin exclusion (only when requested by a manual run)
         if: inputs.drop_mlkit == true || inputs.drop_tts == true
@@ -159,14 +186,16 @@ jobs:
           npx cap sync android
           A=android/app/src/main/assets/public
           echo "Language data copied into the Android project:"; ls -la "$A/vendor/tess/lang"
-          for f in index.html logo.png ocr-worker.js vendor/tess/lang/eng.lstm.bin; do
+          for f in index.html app.js logo.png ocr-worker.js vendor/tess/lang/eng.lstm.bin; do
             [ -f "$A/$f" ] || { echo "::error::cap sync did not copy $f into the Android project"; exit 1; }
           done
           grep -q 'SecureStorage' android/app/src/main/assets/capacitor.plugins.json || { echo "::error::The SecureStorage plugin is missing from the Android project, so saved data would NOT be encrypted"; exit 1; }
           echo "Encrypted storage plugin registered: SecureStorage"
 
       - name: Restore fixed debug signing key
-        if: env.DEBUG_KEYSTORE_B64 != ''
+        if: env.HAVE_DEBUG_KEYSTORE == 'true'
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
         shell: bash
         run: mkdir -p ~/.android && echo "$DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
 
@@ -187,7 +216,7 @@ jobs:
           [ -f "$APK" ] || { echo "::error::APK was not produced"; exit 1; }
           LIST="$(unzip -l "$APK")"
           echo "OCR files packaged inside the APK:"; grep -E 'ocr-worker|vendor/tess' <<<"$LIST" || true
-          for f in assets/public/index.html assets/public/logo.png assets/public/shim.js assets/public/smartscan.js assets/public/ocr-worker.js \
+          for f in assets/public/index.html assets/public/app.js assets/public/logo.png assets/public/shim.js assets/public/smartscan.js assets/public/ocr-worker.js \
                    assets/public/vendor/tess/tesseract.min.js assets/public/vendor/tess/worker.min.js \
                    assets/public/vendor/tess/core/tesseract-core-lstm.wasm.js assets/public/vendor/tess/core/tesseract-core-simd-lstm.wasm.js \
                    assets/public/vendor/tess/lang/eng.lstm.bin; do
@@ -197,7 +226,7 @@ jobs:
           grep -qF "assets/public/vendor/tess/lang/eng.traineddata.gz" <<<"$LIST" || echo "::warning::eng.traineddata.gz is not in the APK (expected on some Android builds; eng.lstm.bin is used instead)"
           echo "APK OK: $(du -h "$APK" | cut -f1)"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: NutriShield-APK${{ steps.legal.outputs.suffix }}
           path: "${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk"
@@ -225,15 +254,16 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/build-info.txt"
           cp "$RUNNER_TEMP/build-info.txt" "$GITHUB_WORKSPACE/build-info.txt"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: NutriShield-build-info
           path: build-info.txt
 
-      # Android App Bundle for Google Play. Signed with the upload key ONLY if all four RELEASE_* secrets exist; otherwise it is
-      # produced UNSIGNED and labelled so (Play will not accept it). No key is generated or stored by this workflow.
-      - name: Build release AAB
-        id: aab
+      # Android App Bundle for Google Play. Gradle builds it UNSIGNED in a step that has no signing secret; the signing is a separate step.
+      # It is signed with the upload key ONLY if all four RELEASE_* secrets exist; otherwise it is labelled UNSIGNED (Play will not accept it).
+      # No key is generated or stored by this workflow.
+      - name: Build release AAB (unsigned; no signing secret in this step)
+        id: aab_build
         shell: bash
         run: |
           set -eo pipefail
@@ -242,33 +272,55 @@ jobs:
           AAB="$(find app/build/outputs/bundle/release -name '*.aab' | head -1)"
           [ -n "$AAB" ] || { echo "::error::AAB was not produced"; exit 1; }
           LIST="$(unzip -l "$AAB")"
-          for f in base/manifest/AndroidManifest.xml base/assets/public/index.html base/assets/public/vendor/tess/lang/eng.lstm.bin; do
+          for f in base/manifest/AndroidManifest.xml base/assets/public/index.html base/assets/public/app.js base/assets/public/vendor/tess/lang/eng.lstm.bin; do
             grep -qF "$f" <<<"$LIST" || { echo "::error::AAB is missing $f"; exit 1; }
           done
-          OUT="$GITHUB_WORKSPACE/NutriShield-release${{ steps.legal.outputs.suffix }}"
-          if [ -n "$RELEASE_KEYSTORE_B64" ] && [ -n "$RELEASE_KEYSTORE_PASSWORD" ] && [ -n "$RELEASE_KEY_ALIAS" ] && [ -n "$RELEASE_KEY_PASSWORD" ]; then
-            echo "$RELEASE_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            cp "$AAB" "$OUT-SIGNED.aab"
-            jarsigner -sigalg SHA256withRSA -digestalg SHA-256 -keystore "$RUNNER_TEMP/release.jks" -storepass:env RELEASE_KEYSTORE_PASSWORD -keypass:env RELEASE_KEY_PASSWORD "$OUT-SIGNED.aab" "$RELEASE_KEY_ALIAS"
-            jarsigner -verify -certs "$OUT-SIGNED.aab" | tail -3
-            rm -f "$RUNNER_TEMP/release.jks"
-            echo "path=$OUT-SIGNED.aab" >> "$GITHUB_OUTPUT"; echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            cp "$AAB" "$OUT-UNSIGNED.aab"
-            echo "::warning::AAB is UNSIGNED (RELEASE_* secrets missing). It cannot be uploaded to Google Play."
-            echo "path=$OUT-UNSIGNED.aab" >> "$GITHUB_OUTPUT"; echo "signed=false" >> "$GITHUB_OUTPUT"
-          fi
-          echo "AAB: $(du -h "$AAB" | cut -f1) signed=$(grep -c signed=true "$GITHUB_OUTPUT" || true)"
+          cp "$AAB" "$RUNNER_TEMP/release-unsigned.aab"
+          echo "AAB built (unsigned): $(du -h "$AAB" | cut -f1)"
 
-      - uses: actions/upload-artifact@v4
+      - name: Sign release AAB (signing secrets are only in this step; no Gradle runs here)
+        id: aab
+        if: env.HAVE_RELEASE_KEY == 'true'
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
+          OUT="$GITHUB_WORKSPACE/NutriShield-release${{ steps.legal.outputs.suffix }}"
+          echo "$RELEASE_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          cp "$RUNNER_TEMP/release-unsigned.aab" "$OUT-SIGNED.aab"
+          jarsigner -sigalg SHA256withRSA -digestalg SHA-256 -keystore "$RUNNER_TEMP/release.jks" -storepass:env RELEASE_KEYSTORE_PASSWORD -keypass:env RELEASE_KEY_PASSWORD "$OUT-SIGNED.aab" "$RELEASE_KEY_ALIAS"
+          jarsigner -verify -certs "$OUT-SIGNED.aab" | tail -3
+          echo "path=$OUT-SIGNED.aab" >> "$GITHUB_OUTPUT"; echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "AAB signed: $(du -h "$OUT-SIGNED.aab" | cut -f1)"
+
+      - name: Label release AAB as UNSIGNED (signing secrets are not available)
+        id: aab_unsigned
+        if: env.HAVE_RELEASE_KEY != 'true'
+        shell: bash
+        run: |
+          set -eo pipefail
+          OUT="$GITHUB_WORKSPACE/NutriShield-release${{ steps.legal.outputs.suffix }}"
+          cp "$RUNNER_TEMP/release-unsigned.aab" "$OUT-UNSIGNED.aab"
+          echo "::warning::AAB is UNSIGNED (RELEASE_* secrets missing). It cannot be uploaded to Google Play."
+          echo "path=$OUT-UNSIGNED.aab" >> "$GITHUB_OUTPUT"; echo "signed=false" >> "$GITHUB_OUTPUT"
+          echo "AAB labelled unsigned: $(du -h "$OUT-UNSIGNED.aab" | cut -f1)"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: NutriShield-AAB
           path: NutriShield-release*.aab
 
-      # Optional signed release APK. Runs only when the four RELEASE_* secrets exist; failure here never blocks the debug APK.
-      - name: Build signed release APK
-        id: release
-        if: env.RELEASE_KEYSTORE_B64 != '' && env.RELEASE_KEYSTORE_PASSWORD != '' && env.RELEASE_KEY_ALIAS != '' && env.RELEASE_KEY_PASSWORD != ''
+      # Optional signed release APK. Runs only when the four RELEASE_* secrets exist. Gradle builds it UNSIGNED without any secret; signing is a
+      # separate step. These three steps never block the debug APK / AAB uploads, but ANY failure turns the whole run red at the end
+      # (see "Fail the run if the signed release APK failed").
+      - name: Build release APK (unsigned; no signing secret in this step)
+        id: rel_build
+        if: env.HAVE_RELEASE_KEY == 'true'
         continue-on-error: true
         shell: bash
         run: |
@@ -277,30 +329,103 @@ jobs:
           UNSIGNED="$(find app/build/outputs/apk/release -name '*.apk' | head -1)"
           [ -n "$UNSIGNED" ] || { echo "::error::release APK was not produced"; exit 1; }
           BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          echo "$RELEASE_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
           "$BT/zipalign" -f -p 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+
+      - name: Sign release APK (signing secrets are only in this step; no Gradle runs here)
+        id: rel_sign
+        if: steps.rel_build.outcome == 'success'
+        continue-on-error: true
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          trap 'rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/aligned.apk"' EXIT
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          echo "$RELEASE_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
           "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$RELEASE_KEY_ALIAS" --ks-pass env:RELEASE_KEYSTORE_PASSWORD --key-pass env:RELEASE_KEY_PASSWORD --out "$GITHUB_WORKSPACE/NutriShield-release.apk" "$RUNNER_TEMP/aligned.apk"
           "$BT/apksigner" verify --verbose "$GITHUB_WORKSPACE/NutriShield-release.apk"
-          rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/aligned.apk"
+
+      - name: Check the signed release APK contents
+        id: rel_check
+        if: steps.rel_sign.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -eo pipefail
           LIST="$(unzip -l "$GITHUB_WORKSPACE/NutriShield-release.apk")"
-          for f in assets/public/index.html assets/public/vendor/tess/tesseract.min.js assets/public/vendor/tess/lang/eng.lstm.bin; do
+          for f in assets/public/index.html assets/public/app.js assets/public/vendor/tess/tesseract.min.js assets/public/vendor/tess/lang/eng.lstm.bin; do
             grep -qF "$f" <<<"$LIST" || { echo "::error::release APK is missing $f"; exit 1; }
           done
           echo "Release APK OK: $(du -h "$GITHUB_WORKSPACE/NutriShield-release.apk" | cut -f1)"
 
-      - uses: actions/upload-artifact@v4
-        if: steps.release.outcome == 'success'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.rel_check.outcome == 'success'
         with:
           name: NutriShield-release-APK${{ steps.legal.outputs.suffix }}
           path: NutriShield-release.apk
 
-      # Off by default: this makes the APK publicly downloadable. Enable with the publish_latest input or repo variable PUBLISH_LATEST_APK=true.
+      # Make a failed signed release APK impossible to miss. Every artifact above has already been uploaded; this only turns the run red.
+      - name: Fail the run if the signed release APK failed
+        if: always() && (steps.rel_build.outcome == 'failure' || steps.rel_sign.outcome == 'failure' || steps.rel_check.outcome == 'failure')
+        env:
+          REL_BUILD: ${{ steps.rel_build.outcome }}
+          REL_SIGN: ${{ steps.rel_sign.outcome }}
+          REL_CHECK: ${{ steps.rel_check.outcome }}
+        shell: bash
+        run: |
+          {
+            echo "### :x: Signed release APK FAILED"
+            echo "- build: $REL_BUILD, sign: $REL_SIGN, content check: $REL_CHECK"
+            echo "- The debug APK and AAB artifacts were produced before this step. NutriShield-release.apk was NOT uploaded."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Signed release APK failed::build=$REL_BUILD sign=$REL_SIGN check=$REL_CHECK. The signed release APK was not produced; the debug APK and AAB artifacts are unaffected."
+          exit 1
+
+  # Public publishing is a separate, write-enabled job. It cannot run unless publishing was requested AND the legal gate reports the legal
+  # documents as production-ready; the first step re-checks that. Off by default: enable with the publish_latest input or repo variable PUBLISH_LATEST_APK=true.
+  publish:
+    name: Publish the debug APK to the public latest release
+    needs: build
+    if: ${{ (inputs.publish_latest == true || vars.PUBLISH_LATEST_APK == 'true') && needs.build.outputs.legal_ready == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Refuse to publish unless the legal documents are production-ready
+        env:
+          LEGAL_READY: ${{ needs.build.outputs.legal_ready }}
+        shell: bash
+        run: |
+          [ "$LEGAL_READY" = "true" ] || { echo "::error::Refusing to publish: the legal documents are not production-ready."; exit 1; }
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: NutriShield-APK${{ needs.build.outputs.suffix }}
+          path: apk
+
+      # No continue-on-error: if the APK can be neither uploaded to nor created on the "latest" release, this step fails and so does the publish job and the run.
       - name: Update Permanent APK Link
-        if: inputs.publish_latest == true || vars.PUBLISH_LATEST_APK == 'true'
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          cp -f "${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk" NutriShield.apk
-          gh release upload latest NutriShield.apk --clobber || gh release create latest NutriShield.apk --title "NutriShield" --notes "Latest NutriShield APK. Development build: legal documents may still be drafts."
-          gh release edit latest --title "NutriShield" --notes "Download the latest NutriShield APK below." || true
+          set -euo pipefail
+          cp -f apk/app-debug.apk NutriShield.apk
+          if gh release upload latest NutriShield.apk --clobber; then
+            echo "Uploaded NutriShield.apk to the existing 'latest' release."
+          elif gh release create latest NutriShield.apk --title "NutriShield" --notes "Latest NutriShield APK."; then
+            echo "Created the 'latest' release with NutriShield.apk."
+          else
+            echo "::error title=Publishing failed::NutriShield.apk could not be uploaded to or created on the 'latest' release. Check that releases are enabled and that the workflow token may write contents."
+            echo "### :x: Public APK publishing FAILED" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if ! gh release edit latest --title "NutriShield" --notes "Download the latest NutriShield APK below."; then
+            echo "::warning title=Release title/notes not updated::The APK was published, but the release title and notes could not be updated."
+          fi
