@@ -429,3 +429,45 @@ jobs:
           if ! gh release edit latest --title "NutriShield" --notes "Download the latest NutriShield APK below."; then
             echo "::warning title=Release title/notes not updated::The APK was published, but the release title and notes could not be updated."
           fi
+
+  # TEST DOWNLOAD LINK (separate from the public `latest` release above; that job and its legal gate are unchanged).
+  # Every push to main/master (and every manual run) uploads the debug APK to a PRE-RELEASE named `latest-test`, so one permanent link
+  # always serves the newest build:
+  #   https://github.com/<owner>/<repo>/releases/download/latest-test/NutriShield-TEST.apk
+  # The release is clearly marked as a test build with draft legal text. To switch it off, set the repo variable DISABLE_TEST_RELEASE=true.
+  publish-test:
+    name: Update the test download link (latest-test pre-release)
+    needs: build
+    if: ${{ vars.DISABLE_TEST_RELEASE != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: NutriShield-APK${{ needs.build.outputs.suffix }}
+          path: apk
+
+      - name: Update the test APK link
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_NUMBER: ${{ github.run_number }}
+          COMMIT_SHA: ${{ github.sha }}
+          LEGAL_READY: ${{ needs.build.outputs.legal_ready }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -f apk/app-debug.apk NutriShield-TEST.apk
+          NOTE="TEST BUILD (debug APK). Build #${RUN_NUMBER}, commit ${COMMIT_SHA:0:7}. Updated automatically on every push."
+          if [ "$LEGAL_READY" != "true" ]; then NOTE="${NOTE} The Terms and Privacy Policy in this build are DRAFTS and not approved: for testing only, not for production use."; fi
+          if gh release view latest-test >/dev/null 2>&1; then
+            gh release upload latest-test NutriShield-TEST.apk --clobber
+            gh release edit latest-test --title "NutriShield TEST build #${RUN_NUMBER}" --notes "$NOTE" --prerelease
+            echo "Updated the latest-test release."
+          else
+            gh release create latest-test NutriShield-TEST.apk --prerelease --target "$COMMIT_SHA" --title "NutriShield TEST build #${RUN_NUMBER}" --notes "$NOTE"
+            echo "Created the latest-test release."
+          fi
+          echo "### Test link: https://github.com/${GH_REPO}/releases/download/latest-test/NutriShield-TEST.apk (build #${RUN_NUMBER})" >> "$GITHUB_STEP_SUMMARY"
