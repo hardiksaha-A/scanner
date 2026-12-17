@@ -1,6 +1,6 @@
 name: Build NutriShield APK and AAB
 
-# Based on the original build.yaml (SHA-256 77589b426af0c29a...) and intended for the Phase 7 app package (nutrishield-app.zip). The legal gate, the draft/not-for-release
+# Based on the original build.yaml (SHA-256 77589b426af0c29a...) and intended for the app package nutrishield-app.zip, v1.6.0 (the zip must be named exactly nutrishield-app.zip; versionName is read from its package.json). The legal gate, the draft/not-for-release
 # labelling, verify.js, the manifest audit and every signing condition are unchanged.
 # CI hardening (fix phase 8, finding NS-03). Behaviour of every build step is unchanged. What changed:
 #  - Signing secrets are no longer job-wide: only the steps that SIGN see them, and no Gradle build ever runs with them (the AAB and the release APK are
